@@ -1,0 +1,10 @@
+# Daily brief, every morning at 07:00 local time.
+# Install with `crontab -e`, then paste the line below and fix the path.
+# It pulls the last 24h of indicators from MISP and writes the brief.
+# Needs the stack up (docker compose up -d) and Ollama running on the host.
+# If Ollama is down, the brief still writes, indicators only.
+
+0 7 * * * cd /path/to/threat-intel-automation && docker compose run --rm brief >> logs/brief.log 2>&1
+
+# Host Python alternative, no Docker for the brief step:
+# 0 7 * * * cd /path/to/threat-intel-automation && MISP_URL=http://localhost:18080 MISP_API_KEY=your-key python3 scripts/fetch_indicators.py --out data/indicators.json && python3 scripts/brief.py --indicators data/indicators.json >> logs/brief.log 2>&1

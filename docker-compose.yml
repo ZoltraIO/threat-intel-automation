@@ -1,0 +1,181 @@
+# Daily threat-intel brief: MISP + feeds + local LLM
+#
+# Slimmed lab version of the official MISP/misp-docker compose
+# (https://github.com/MISP/misp-docker). The upstream file also ships a mail
+# relay, an optional misp-guard proxy and build contexts. This file drops
+# those and uses prebuilt images only, so the stack runs with
+# `docker compose pull && docker compose up -d` and nothing else.
+# Ports bind to loopback only. There is no TLS in this lab setup. Do not
+# expose it beyond localhost without adding a reverse proxy with TLS.
+#
+# Needs Docker Engine 25+ and Compose 2.17+. Roughly 4 GB RAM and 20 GB disk.
+# Images are pinned. Check https://github.com/MISP/misp-docker/releases
+# before bumping a tag.
+
+services:
+  redis:
+    image: ghcr.io/valkey-io/valkey:7.2
+    restart: always
+    command: valkey-server --requirepass "${REDIS_PASSWORD:-misp-redis-change-me}"
+    environment:
+      - TZ=${TZ:-UTC}
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "${REDIS_PASSWORD:-misp-redis-change-me}", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
+    volumes:
+      - cache_data:/data
+
+  db:
+    # MariaDB, not MySQL: upstream picked it for ARM support and collations.
+    image: ghcr.io/mariadb/mariadb:10.11
+    restart: always
+    environment:
+      - MYSQL_USER=${MYSQL_USER:-misp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-misp-db-change-me}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-misp-root-change-me}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-misp}
+      - TZ=${TZ:-UTC}
+    command: >
+      --innodb-buffer-pool-size=2048M
+      --innodb-change-buffering=none
+      --innodb-log-file-size=600M
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "--user=${MYSQL_USER:-misp}", "--password=${MYSQL_PASSWORD:-misp-db-change-me}", "status"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 30s
+
+  misp-core-init:
+    # Fixes ownership of the bind-mounted host directories before misp-core
+    # starts. misp-core runs as a fixed non-root user and cannot chown them
+    # itself on first start. Same image as misp-core, different entrypoint.
+    image: ghcr.io/misp/misp-docker/misp-core:v3.0.0
+    entrypoint: ["/init.sh"]
+    user: "0:0"
+    restart: "no"
+    volumes:
+      - ./configs:/var/www/MISP/app/Config
+      - ./logs:/var/www/MISP/app/tmp/logs
+      - ./files:/var/www/MISP/app/files
+      - ./.gnupg:/var/www/MISP/.gnupg
+
+  misp-core:
+    image: ghcr.io/misp/misp-docker/misp-core:v3.0.0
+    restart: always
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      misp-modules:
+        condition: service_healthy
+      misp-core-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: bash -c 'echo > /dev/tcp/127.0.0.1/9002' || exit 1
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 300s
+    expose:
+      - "9002"
+    volumes:
+      - ./configs:/var/www/MISP/app/Config
+      - ./logs:/var/www/MISP/app/tmp/logs
+      - ./files:/var/www/MISP/app/files
+      - ./.gnupg:/var/www/MISP/.gnupg
+    cap_add:
+      - AUDIT_WRITE
+    environment:
+      - BASE_URL=${BASE_URL:?Set BASE_URL in .env, e.g. http://localhost:18080}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@admin.test}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin}
+      - ADMIN_KEY=${ADMIN_KEY:-}
+      - ADMIN_ORG=${ADMIN_ORG:-ORGNAME}
+      - GPG_PASSPHRASE=${GPG_PASSPHRASE:-passphrase}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - SALT=${SALT:-}
+      - TZ=${TZ:-UTC}
+      - MYSQL_HOST=db
+      - MYSQL_PORT=3306
+      - MYSQL_USER=${MYSQL_USER:-misp}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-misp-db-change-me}
+      - MYSQL_DATABASE=${MYSQL_DATABASE:-misp}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-misp-redis-change-me}
+      - FETCH_FEED_INTERVAL=${FETCH_FEED_INTERVAL:-1h}
+      - CACHE_FEED_INTERVAL=${CACHE_FEED_INTERVAL:-1h}
+
+  misp-modules:
+    image: ghcr.io/misp/misp-docker/misp-modules:v3.1.7
+    restart: always
+    healthcheck:
+      test: "/bin/bash -c '</dev/tcp/localhost/6666'"
+      interval: 5s
+      timeout: 2s
+      retries: 5
+      start_period: 10s
+    environment:
+      - TZ=${TZ:-UTC}
+
+  misp-nginx:
+    image: ghcr.io/misp/misp-docker/misp-nginx:v3.0.0
+    restart: always
+    depends_on:
+      misp-core:
+        condition: service_healthy
+    ports:
+      # Loopback only. Change 18080 if the port is taken.
+      - "127.0.0.1:${NGINX_HTTP_PORT:-18080}:8080"
+    volumes:
+      - ./ssl:/etc/nginx/certs:ro
+    tmpfs:
+      - /var/cache/nginx
+      - /tmp
+    user: nginx
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - TZ=${TZ:-UTC}
+      - BASE_URL=${BASE_URL:?Set BASE_URL in .env, e.g. http://localhost:18080}
+      - FASTCGI_LISTEN=misp-core:9002
+
+  brief:
+    # Runs the daily brief script once, then exits. Scheduled with
+    # `docker compose run --rm brief` (see cron/daily-brief.cron.example).
+    # Stays out of the way on `docker compose up` thanks to its profile.
+    profiles:
+      - brief
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile
+    depends_on:
+      misp-nginx:
+        condition: service_started
+    environment:
+      - MISP_URL=http://misp-nginx:8080
+      - MISP_API_KEY=${MISP_API_KEY:-}
+      - OLLAMA_URL=http://host.docker.internal:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./briefs:/app/briefs
+      - ./data:/app/data
+      - ./brief-template.md:/app/brief-template.md:ro
+    working_dir: /app
+    command: ["sh", "-c", "python scripts/fetch_indicators.py --out data/indicators.json && python scripts/brief.py --indicators data/indicators.json"]
+
+volumes:
+  mysql_data:
+  cache_data:
