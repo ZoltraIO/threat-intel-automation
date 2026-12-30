@@ -105,13 +105,3 @@ lives. Ollama going down and an empty pull both degrade gracefully,
 with a note in the brief either way. A failed MISP pull is the
 exception. fetch exits on an API error and writes no indicators file,
 so no brief lands at all.
-
-## What I didn't test
-
-no Docker in the environment I built this in, so the stack never booted
-here. The MISP API calls are written from the API docs and the feed URLs
-were checked live, but the full loop, feed pull to fetch to LLM brief,
-hasn't run end to end yet. The indicators-only fallback exists in code
-for when Ollama is unreachable. Like the rest of the loop it is
-untested. First run on a real machine will shake something out, and that
-run is the next step.
